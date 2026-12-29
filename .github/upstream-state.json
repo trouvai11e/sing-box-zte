@@ -1,0 +1,11 @@
+{
+  "tracked_minor": "1.14",
+  "sing_box_base": "v1.14.8",
+  "ref_zte_repo": "v62p7w24s9-pixel/sing-box-zte",
+  "ref_zte_branch": "zte-zxsec",
+  "ref_zte_sha": "89441352c5ff10a3dba96cd05ae8ed01a3ed0259",
+  "ref_zwrt_repo": "fxfall/ZWRT",
+  "ref_zwrt_branch": "next",
+  "ref_zwrt_sec_sha": "3fe139f6bb9686812cc5bcd88f24d708f85eeb4a",
+  "ref_zwrt_prism_sha": "a60560f6c7dfa8ed2055679ea502e50b3c85b923"
+}

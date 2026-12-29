@@ -1,0 +1,414 @@
+name: Upstream Sync & Watch
+
+on:
+  schedule:
+    - cron: "15 2 * * *"
+  workflow_dispatch:
+    inputs:
+      force_tag:
+        description: "Optional upstream SagerNet/sing-box tag to merge (e.g. v1.14.12)"
+        required: false
+        default: ""
+      dry_run:
+        description: "Check, merge, and test without pushing branch or opening PR/Issues"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: false
+
+env:
+  GO_VERSION: "1.26"
+  GOTOOLCHAIN: local
+  SLIM_TAGS: "with_quic,with_utls,with_clash_api,with_zxsec_slim,badlinkname,tfogo_checklinkname0"
+
+jobs:
+  sync-sing-box:
+    name: Check & Merge SagerNet/sing-box
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Discover target upstream release
+        id: discover
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_TAG: ${{ inputs.force_tag }}
+        run: |
+          set -euo pipefail
+          TRACKED_MINOR="$(python3 -c 'import json; print(json.load(open(".github/upstream-state.json"))["tracked_minor"])')"
+          BASE_TAG="$(python3 -c 'import json; print(json.load(open(".github/upstream-state.json"))["sing_box_base"])')"
+          echo "tracked_minor=${TRACKED_MINOR}" >> "${GITHUB_OUTPUT}"
+          echo "base_tag=${BASE_TAG}" >> "${GITHUB_OUTPUT}"
+
+          gh api "repos/SagerNet/sing-box/releases?per_page=50" > /tmp/sb_releases.json
+          python3 - "${TRACKED_MINOR}" "${BASE_TAG}" "${FORCE_TAG}" /tmp/sb_releases.json << 'PY' >> "${GITHUB_OUTPUT}"
+          import json, re, sys
+
+          tracked_minor, base_tag, force_tag, path = sys.argv[1], sys.argv[2], sys.argv[3].strip(), sys.argv[4]
+          releases = json.load(open(path))
+          pat = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+
+          def parse_ver(tag):
+              m = pat.match(tag)
+              return tuple(int(x) for x in m.groups()) if m else None
+
+          tracked_tuple = tuple(int(x) for x in tracked_minor.split("."))
+          base_ver = parse_ver(base_tag) or (0, 0, 0)
+          stable = []
+          for rel in releases:
+              if rel.get("draft") or rel.get("prerelease"):
+                  continue
+              tag = rel.get("tag_name", "")
+              ver = parse_ver(tag)
+              if ver is not None:
+                  stable.append((ver, tag))
+
+          stable.sort(key=lambda x: x[0], reverse=True)
+          overall_latest = stable[0][1] if stable else ""
+          overall_ver = stable[0][0] if stable else (0, 0, 0)
+          minor_notice = "true" if overall_ver[:2] > tracked_tuple else "false"
+
+          if force_tag:
+              target_tag = force_tag
+              target_ver = parse_ver(force_tag)
+              up_to_date = "true" if (target_ver is not None and target_ver <= base_ver) else "false"
+          else:
+              in_track = [x for x in stable if x[0][:2] == tracked_tuple]
+              target_tag = in_track[0][1] if in_track else ""
+              target_ver = in_track[0][0] if in_track else (0, 0, 0)
+              up_to_date = "true" if (not target_tag or target_ver <= base_ver) else "false"
+
+          print(f"overall_latest={overall_latest}")
+          print(f"minor_notice={minor_notice}")
+          print(f"target_tag={target_tag}")
+          print(f"up_to_date={up_to_date}")
+          PY
+          rm -f /tmp/sb_releases.json
+
+      - name: Notify if new major/minor stable series released
+        if: ${{ steps.discover.outputs.minor_notice == 'true' && inputs.dry_run != true }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OVERALL_LATEST: ${{ steps.discover.outputs.overall_latest }}
+          TRACKED_MINOR: ${{ steps.discover.outputs.tracked_minor }}
+        run: |
+          set -euo pipefail
+          TITLE="[Upstream Notice] SagerNet/sing-box ${OVERALL_LATEST} released"
+          EXISTING="$(gh issue list --state open --limit 100 --json number,title | python3 -c 'import json,sys; t=sys.argv[1]; print(next((str(i["number"]) for i in json.load(sys.stdin) if i["title"]==t), ""))' "${TITLE}")"
+          if [[ -n "${EXISTING}" ]]; then
+            echo "Notice issue #${EXISTING} already open for ${OVERALL_LATEST}."
+            exit 0
+          fi
+          cat > /tmp/notice_body.md <<EOF
+          Upstream \`SagerNet/sing-box\` has released stable **${OVERALL_LATEST}**, which is newer than the currently tracked minor series **\`${TRACKED_MINOR}.x\`**.
+
+          Per repository policy, automated merges stay within \`${TRACKED_MINOR}.x\` until \`fxfall/ZWRT\` \`luci-app-prism\` (\`prism-json.uc\`) confirms compatibility with the new minor series config schema.
+
+          **Next steps:**
+          1. Check \`fxfall/ZWRT\` \`package/fxfall/luci-app-prism\` for \`${OVERALL_LATEST}\` schema support.
+          2. When ready, update \`tracked_minor\` in \`.github/upstream-state.json\` and run \`upstream-sync.yml\`.
+          EOF
+          sed -i 's/^          //' /tmp/notice_body.md
+          gh issue create --title "${TITLE}" --body-file /tmp/notice_body.md
+
+      - name: Attempt 3-way merge-tree, verify & open PR
+        id: merge
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ steps.discover.outputs.target_tag }}
+          UP_TO_DATE: ${{ steps.discover.outputs.up_to_date }}
+          BASE_TAG: ${{ steps.discover.outputs.base_tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${TARGET_TAG}" || "${UP_TO_DATE}" == "true" ]]; then
+            echo "Already up to date (base=${BASE_TAG}, target=${TARGET_TAG})."
+            exit 0
+          fi
+
+          BRANCH="sync/sing-box-${TARGET_TAG}"
+          if [[ "${DRY_RUN}" != "true" ]]; then
+            OPEN_PR="$(gh pr list --state open --head "${BRANCH}" --json number --jq '.[0].number' || true)"
+            if [[ -n "${OPEN_PR}" ]]; then
+              echo "PR #${OPEN_PR} is already open for ${BRANCH}."
+              exit 0
+            fi
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "${BRANCH}" main
+
+          chmod +x scripts/merge-upstream.sh
+          set +e
+          ./scripts/merge-upstream.sh "${TARGET_TAG}"
+          MERGE_RC=$?
+          set -e
+
+          if [[ "${MERGE_RC}" -eq 2 ]]; then
+            CONFLICTS="$(cat /tmp/merge_upstream_conflicts.txt 2>/dev/null || echo '(unknown)')"
+            echo "Merge conflicts detected:"
+            echo "${CONFLICTS}"
+
+            if [[ "${DRY_RUN}" == "true" ]]; then
+              echo "Dry run: skipping conflict issue creation."
+              exit 0
+            fi
+
+            TITLE="[Upstream Conflict] Merge SagerNet/sing-box ${TARGET_TAG}"
+            CONFLICT_MD="$(printf '%s\n' "${CONFLICTS}" | sed 's/^/- `/; s/$/`/')"
+            {
+              echo "Automated 3-way \`git merge-tree\` of \`SagerNet/sing-box\` (\`${BASE_TAG}\` → **\`${TARGET_TAG}\`**) hit conflicts in:"
+              echo ""
+              echo "${CONFLICT_MD}"
+              echo ""
+              echo "### Manual resolution commands"
+              echo '```bash'
+              echo "git pull --ff-only origin main"
+              echo "git checkout -B ${BRANCH} main"
+              echo "./scripts/merge-upstream.sh ${TARGET_TAG} --apply-conflicts"
+              echo "# Resolve the listed conflicts while keeping all ZTE zxsec hooks & go.mod replace directive"
+              echo "# Update .github/upstream-state.json sing_box_base -> ${TARGET_TAG}"
+              echo "git add -A"
+              echo "git commit -m \"chore(upstream): upgrade sing-box to ${TARGET_TAG}\""
+              echo "git push -u origin ${BRANCH}"
+              echo '```'
+              echo ""
+              echo "No upstream commits are ever imported into \`main\`."
+            } > /tmp/conflict_body.md
+
+            EXISTING="$(gh issue list --state open --limit 100 --json number,title | python3 -c 'import json,sys; t=sys.argv[1]; print(next((str(i["number"]) for i in json.load(sys.stdin) if i["title"]==t), ""))' "${TITLE}")"
+            if [[ -n "${EXISTING}" ]]; then
+              gh issue comment "${EXISTING}" --body-file /tmp/conflict_body.md
+            else
+              gh issue create --title "${TITLE}" --body-file /tmp/conflict_body.md
+            fi
+            exit 0
+          elif [[ "${MERGE_RC}" -ne 0 ]]; then
+            echo "ERROR: scripts/merge-upstream.sh failed with rc=${MERGE_RC}" >&2
+            exit "${MERGE_RC}"
+          fi
+
+          # Commit as a SINGLE clean commit on top of main (zero upstream commits imported)
+          git commit -m "chore(upstream): upgrade sing-box to ${TARGET_TAG}"
+
+          # Verify merged tree with Go 1.26 (PRs opened by GITHUB_TOKEN do not trigger on: pull_request)
+          SHARED_LDFLAGS="$(tr '\n' ' ' < release/LDFLAGS)"
+          VERIFY_OK="true"
+          VERIFY_LOG="/tmp/verify_sync.log"
+          : > "${VERIFY_LOG}"
+          {
+            echo "=== 1. third_party/go-zx279133-sec vet & race test ==="
+            (cd third_party/go-zx279133-sec && go vet ./... && go test -race -count=1 ./...)
+            echo "=== 2. go vet (SLIM_TAGS) ==="
+            go vet -tags "${SLIM_TAGS}" ./common/zxsec ./common/tls ./protocol/vless ./protocol/vmess ./experimental/clashapi
+            echo "=== 3. go test -race ./common/zxsec ./experimental/clashapi ==="
+            go test -race -count=1 -tags "${SLIM_TAGS}" -ldflags "${SHARED_LDFLAGS}" ./common/zxsec ./experimental/clashapi
+            echo "=== 4. TestZXSecSlim ==="
+            go test -count=1 -tags "${SLIM_TAGS}" -ldflags "-checklinkname=0 ${SHARED_LDFLAGS}" ./include -run 'TestZXSecSlim'
+            echo "=== 5. Cross-build static linux/arm64 ELF ==="
+            CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build \
+              -trimpath \
+              -tags "${SLIM_TAGS}" \
+              -ldflags "-s -w -buildid= ${SHARED_LDFLAGS} -X 'github.com/sagernet/sing-box/constant.Version=${TARGET_TAG#v}-sync-check'" \
+              -o /tmp/sing-box-arm64-check \
+              ./cmd/sing-box
+            FILE_INFO="$(file /tmp/sing-box-arm64-check)"
+            echo "Built: ${FILE_INFO}"
+            echo "${FILE_INFO}" | grep -q 'ARM aarch64'
+            echo "${FILE_INFO}" | grep -q 'statically linked'
+            rm -f /tmp/sing-box-arm64-check
+          } > "${VERIFY_LOG}" 2>&1 || VERIFY_OK="false"
+
+          cat "${VERIFY_LOG}"
+
+          if [[ "${DRY_RUN}" == "true" ]]; then
+            echo "Dry run complete (VERIFY_OK=${VERIFY_OK}). Skipping push/PR."
+            if [[ "${VERIFY_OK}" != "true" ]]; then
+              exit 1
+            fi
+            exit 0
+          fi
+
+          git push -u origin "${BRANCH}" --force-with-lease
+
+          TAIL_LOG="$(tail -n 60 "${VERIFY_LOG}")"
+          if [[ "${VERIFY_OK}" == "true" ]]; then
+            STATUS_LINE="✅ **All Go 1.26 checks passed** (\`third_party/go-zx279133-sec\` vet+race, \`common/zxsec\` + \`clashapi\` vet+race, \`TestZXSecSlim\`, static \`linux/arm64\` ELF build)."
+          else
+            STATUS_LINE="❌ **Verification failed** — inspect the log excerpt below before merging."
+          fi
+
+          {
+            echo "Automated 3-way \`git merge-tree\` upgrade of \`SagerNet/sing-box\` (\`${BASE_TAG}\` → **\`${TARGET_TAG}\`**)."
+            echo "- Single clean commit (no upstream commits imported into \`main\`)."
+            echo "- Upstream \`.github/workflows/*\` changes excluded."
+            echo "- \`.github/upstream-state.json\` updated to \`${TARGET_TAG}\`."
+            echo ""
+            echo "${STATUS_LINE}"
+            echo ""
+            echo "> **Note:** PRs created by \`GITHUB_TOKEN\` do not trigger \`on: pull_request\` automatically, so the full test and ARM64 build suite was run directly inside \`upstream-sync.yml\`."
+            echo ""
+            echo "<details><summary>Verification log (tail)</summary>"
+            echo ""
+            echo '```text'
+            echo "${TAIL_LOG}"
+            echo '```'
+            echo "</details>"
+            echo ""
+            echo "### After merging"
+            echo "Trigger \`release-zxsec.yml\` with tag \`${TARGET_TAG}-zxsec.1\` (or push tag \`${TARGET_TAG}-zxsec.1\`) to publish the new release."
+          } > /tmp/pr_body.md
+
+          PR_URL=""
+          if PR_URL="$(gh pr create --base main --head "${BRANCH}" --title "chore(upstream): upgrade sing-box to ${TARGET_TAG}" --body-file /tmp/pr_body.md)"; then
+            echo "Opened PR: ${PR_URL}"
+          else
+            echo "WARN: gh pr create failed; opening fallback issue."
+            ISSUE_TITLE="[Upstream Sync Ready] Merge SagerNet/sing-box ${TARGET_TAG}"
+            {
+              echo "Branch \`${BRANCH}\` was merged and pushed, but \`gh pr create\` failed (ensure **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests** is enabled)."
+              echo ""
+              echo "Compare / open PR manually: https://github.com/${GITHUB_REPOSITORY}/compare/main...${BRANCH}"
+              echo ""
+              cat /tmp/pr_body.md
+            } > /tmp/fallback_body.md
+            EXISTING="$(gh issue list --state open --limit 100 --json number,title | python3 -c 'import json,sys; t=sys.argv[1]; print(next((str(i["number"]) for i in json.load(sys.stdin) if i["title"]==t), ""))' "${ISSUE_TITLE}")"
+            if [[ -n "${EXISTING}" ]]; then
+              gh issue comment "${EXISTING}" --body-file /tmp/fallback_body.md
+            else
+              gh issue create --title "${ISSUE_TITLE}" --body-file /tmp/fallback_body.md
+            fi
+          fi
+
+  watch-zte-and-zwrt:
+    name: Watch sing-box-zte & fxfall/ZWRT
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Check v62p7w24s9-pixel/sing-box-zte & fxfall/ZWRT
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          python3 - "${DRY_RUN}" << 'PY'
+          import json, subprocess, sys
+
+          dry_run = sys.argv[1] == "true"
+          state = json.load(open(".github/upstream-state.json"))
+
+          def gh_json(endpoint):
+              out = subprocess.check_output(["gh", "api", endpoint], text=True)
+              return json.loads(out)
+
+          def ensure_issue(title, body):
+              if dry_run:
+                  print(f"[dry-run] would open/update issue: {title}\n{body}")
+                  return
+              out = subprocess.check_output([
+                  "gh", "issue", "list", "--state", "open",
+                  "--limit", "100",
+                  "--json", "number,title",
+              ], text=True)
+              issues = [i for i in json.loads(out) if i["title"] == title]
+              if issues:
+                  num = str(issues[0]["number"])
+                  existing_body = subprocess.check_output(
+                      ["gh", "issue", "view", num, "--json", "body", "--jq", ".body"],
+                      text=True,
+                  ).strip()
+                  if existing_body == body.strip():
+                      print(f"Issue #{num} already up to date: {title}")
+                      return
+                  subprocess.check_call(["gh", "issue", "edit", num, "--body", body])
+                  print(f"Updated issue #{num}: {title}")
+              else:
+                  subprocess.check_call(["gh", "issue", "create", "--title", title, "--body", body])
+                  print(f"Created issue: {title}")
+
+          # 1. Watch v62p7w24s9-pixel/sing-box-zte
+          zte_repo = state["ref_zte_repo"]
+          zte_branch = state["ref_zte_branch"]
+          zte_old = state["ref_zte_sha"]
+          zte_head = gh_json(f"repos/{zte_repo}/commits/{zte_branch}")["sha"]
+          print(f"ZTE ref: tracked={zte_old[:8]} latest={zte_head[:8]}")
+          if zte_head != zte_old:
+              cmp = gh_json(f"repos/{zte_repo}/compare/{zte_old}...{zte_head}")
+              commits = cmp.get("commits", [])
+              lines = [
+                  f"- `{c['sha'][:7]}` {c['commit']['committer']['date'][:10]} — {c['commit']['message'].splitlines()[0]}"
+                  for c in commits[:20]
+              ]
+              summary = "\n".join(lines) if lines else f"(diverged or force-pushed; HEAD is `{zte_head}`)"
+              title = f"[Upstream Watch] {zte_repo} updated"
+              body = (
+                  f"`{zte_repo}@{zte_branch}` moved from `{zte_old[:8]}` to **`{zte_head[:8]}`**.\n\n"
+                  f"Compare: https://github.com/{zte_repo}/compare/{zte_old[:8]}...{zte_head[:8]}\n\n"
+                  f"### Commits\n{summary}\n\n"
+                  f"After reviewing/porting any relevant ZTE hardware patches, update `ref_zte_sha` in `.github/upstream-state.json` to `{zte_head}`."
+              )
+              ensure_issue(title, body)
+
+          # 2. Watch fxfall/ZWRT zx-sec-ctl & luci-app-prism
+          zwrt_repo = state["ref_zwrt_repo"]
+          zwrt_branch = state["ref_zwrt_branch"]
+          sec_old = state["ref_zwrt_sec_sha"]
+          prism_old = state["ref_zwrt_prism_sha"]
+          sec_latest = gh_json(f"repos/{zwrt_repo}/commits?sha={zwrt_branch}&path=package/zte/zx-sec-ctl&per_page=1")[0]
+          prism_latest = gh_json(f"repos/{zwrt_repo}/commits?sha={zwrt_branch}&path=package/fxfall/luci-app-prism&per_page=1")[0]
+          sec_head = sec_latest["sha"]
+          prism_head = prism_latest["sha"]
+          print(f"ZWRT zx-sec-ctl: tracked={sec_old[:8]} latest={sec_head[:8]}")
+          print(f"ZWRT luci-app-prism: tracked={prism_old[:8]} latest={prism_head[:8]}")
+
+          sections = []
+          if sec_head != sec_old:
+              msg = sec_latest["commit"]["message"].splitlines()[0]
+              dt = sec_latest["commit"]["committer"]["date"][:10]
+              sections.append(
+                  f"### `package/zte/zx-sec-ctl`\n"
+                  f"- `{sec_old[:8]}` -> **`{sec_head[:8]}`** ({dt}): {msg}\n"
+                  f"- Compare: https://github.com/{zwrt_repo}/compare/{sec_old[:8]}...{sec_head[:8]}\n"
+                  f"- New `ref_zwrt_sec_sha`: `{sec_head}`"
+              )
+          if prism_head != prism_old:
+              msg = prism_latest["commit"]["message"].splitlines()[0]
+              dt = prism_latest["commit"]["committer"]["date"][:10]
+              sections.append(
+                  f"### `package/fxfall/luci-app-prism`\n"
+                  f"- `{prism_old[:8]}` -> **`{prism_head[:8]}`** ({dt}): {msg}\n"
+                  f"- Compare: https://github.com/{zwrt_repo}/compare/{prism_old[:8]}...{prism_head[:8]}\n"
+                  f"- New `ref_zwrt_prism_sha`: `{prism_head}`"
+              )
+          if sections:
+              title = f"[Upstream Watch] {zwrt_repo} (zx-sec-ctl / luci-app-prism) updated"
+              body = (
+                  f"Detected updates in `{zwrt_repo}@{zwrt_branch}` relevant to ZTE SEC UAPI or Prism compatibility:\n\n"
+                  + "\n\n".join(sections)
+                  + "\n\nReview for any UAPI, `prism-json.uc` config schema, or `/zxsec` changes, then update `.github/upstream-state.json`."
+              )
+              ensure_issue(title, body)
+          PY
