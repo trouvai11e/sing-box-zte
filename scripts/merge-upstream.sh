@@ -32,11 +32,9 @@ fi
 
 echo "[merge-upstream] base=${BASE_TAG} target=${TARGET_TAG}"
 
-git remote add upstream https://github.com/SagerNet/sing-box.git 2>/dev/null || \
-  git remote set-url upstream https://github.com/SagerNet/sing-box.git
-
-# Fetch ONLY the two tag trees into private refs (never touching refs/tags/* or HEAD ancestry)
-git fetch --no-tags --depth=1 upstream \
+# Fetch ONLY the two tag trees directly by URL into private refs (never adding an 'upstream'
+# remote that would hijack gh CLI default target, and never touching refs/tags/* or HEAD ancestry)
+git fetch --no-tags --depth=1 https://github.com/SagerNet/sing-box.git \
   "refs/tags/${BASE_TAG}:refs/upstream-tags/${BASE_TAG}" \
   "refs/tags/${TARGET_TAG}:refs/upstream-tags/${TARGET_TAG}"
 

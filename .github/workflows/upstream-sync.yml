@@ -25,6 +25,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  GH_REPO: ${{ github.repository }}
   GO_VERSION: "1.26"
   GOTOOLCHAIN: local
   SLIM_TAGS: "with_quic,with_utls,with_clash_api,with_zxsec_slim,badlinkname,tfogo_checklinkname0"
