@@ -34,6 +34,7 @@ jobs:
   sync-sing-box:
     name: Check & Merge SagerNet/sing-box
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout main
         uses: actions/checkout@v4
@@ -216,13 +217,16 @@ jobs:
           VERIFY_OK="true"
           VERIFY_LOG="/tmp/verify_sync.log"
           : > "${VERIFY_LOG}"
-          {
+          # An OR-list would suppress errexit throughout the verification block.
+          set +e
+          (
+            set -eo pipefail
             echo "=== 1. third_party/go-zx279133-sec vet & race test ==="
             (cd third_party/go-zx279133-sec && go vet ./... && go test -race -count=1 ./...)
             echo "=== 2. go vet (SLIM_TAGS) ==="
-            go vet -tags "${SLIM_TAGS}" ./common/zxsec ./common/tls ./protocol/vless ./protocol/vmess ./experimental/clashapi
-            echo "=== 3. go test -race ./common/zxsec ./experimental/clashapi ==="
-            go test -race -count=1 -tags "${SLIM_TAGS}" -ldflags "${SHARED_LDFLAGS}" ./common/zxsec ./experimental/clashapi
+            go vet -tags "${SLIM_TAGS}" ./common/dialer ./route/rule ./common/zxsec ./common/tls ./protocol/vless ./protocol/vmess ./experimental/clashapi
+            echo "=== 3. go test -race ./common/dialer ./route/rule ./common/zxsec ./experimental/clashapi ==="
+            go test -race -count=1 -tags "${SLIM_TAGS}" -ldflags "${SHARED_LDFLAGS}" ./common/dialer ./route/rule ./common/zxsec ./experimental/clashapi
             echo "=== 4. TestZXSecSlim ==="
             go test -count=1 -tags "${SLIM_TAGS}" -ldflags "-checklinkname=0 ${SHARED_LDFLAGS}" ./include -run 'TestZXSecSlim'
             echo "=== 5. Cross-build static linux/arm64 ELF ==="
@@ -237,7 +241,12 @@ jobs:
             echo "${FILE_INFO}" | grep -q 'ARM aarch64'
             echo "${FILE_INFO}" | grep -q 'statically linked'
             rm -f /tmp/sing-box-arm64-check
-          } > "${VERIFY_LOG}" 2>&1 || VERIFY_OK="false"
+          ) > "${VERIFY_LOG}" 2>&1
+          VERIFY_RC=$?
+          set -e
+          if (( VERIFY_RC != 0 )); then
+            VERIFY_OK="false"
+          fi
 
           cat "${VERIFY_LOG}"
 
@@ -280,7 +289,11 @@ jobs:
           } > /tmp/pr_body.md
 
           PR_URL=""
-          if PR_URL="$(gh pr create --base main --head "${BRANCH}" --title "chore(upstream): upgrade sing-box to ${TARGET_TAG}" --body-file /tmp/pr_body.md)"; then
+          PR_ARGS=()
+          if [[ "${VERIFY_OK}" != "true" ]]; then
+            PR_ARGS+=(--draft)
+          fi
+          if PR_URL="$(gh pr create "${PR_ARGS[@]}" --base main --head "${BRANCH}" --title "chore(upstream): upgrade sing-box to ${TARGET_TAG}" --body-file /tmp/pr_body.md)"; then
             echo "Opened PR: ${PR_URL}"
           else
             echo "WARN: gh pr create failed; opening fallback issue."
@@ -299,10 +312,14 @@ jobs:
               gh issue create --title "${ISSUE_TITLE}" --body-file /tmp/fallback_body.md
             fi
           fi
+          if [[ "${VERIFY_OK}" != "true" ]]; then
+            exit 1
+          fi
 
   watch-zte-and-zwrt:
     name: Watch sing-box-zte & fxfall/ZWRT
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout main
         uses: actions/checkout@v4

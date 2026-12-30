@@ -16,7 +16,11 @@ OUT_BIN="${1:-$ROOT_DIR/sing-box-linux-arm64-zte}"
 SLIM_TAGS="with_quic,with_utls,with_clash_api,with_zxsec_slim,badlinkname,tfogo_checklinkname0"
 SHARED_LDFLAGS="$(tr '\n' ' ' < release/LDFLAGS)"
 
-BASE_TAG="$(git describe --tags --abbrev=0 2>/dev/null || echo 'v1.14.8')"
+BASE_TAG="$(python3 -c 'import json; print(json.load(open(".github/upstream-state.json")).get("sing_box_base") or "")' 2>/dev/null || true)"
+if [[ -z "${BASE_TAG}" ]]; then
+    BASE_TAG="$(git describe --tags --abbrev=0 2>/dev/null || echo 'dev')"
+fi
+BASE_TAG="${BASE_TAG%%-zxsec*}"
 SHORT_SHA="$(git rev-parse --short HEAD 2>/dev/null || echo 'local')"
 VERSION="${SINGBOX_VERSION:-${BASE_TAG#v}-zxsec-${SHORT_SHA}}"
 

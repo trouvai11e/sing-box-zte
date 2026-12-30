@@ -26,7 +26,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: "${{ github.workflow }}-${{ github.ref }}"
@@ -41,6 +41,7 @@ jobs:
   test:
     name: Vet & Race Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -60,14 +61,17 @@ jobs:
       - name: Vet & Race Test ZXSEC, Slim Registry & Clash API
         run: |
           SHARED_LDFLAGS="$(tr '\n' ' ' < release/LDFLAGS)"
-          go vet -tags "${SLIM_TAGS}" ./common/zxsec ./common/tls ./protocol/vless ./protocol/vmess ./experimental/clashapi
-          go test -race -count=1 -tags "${SLIM_TAGS}" -ldflags "${SHARED_LDFLAGS}" ./common/zxsec ./experimental/clashapi
+          go vet -tags "${SLIM_TAGS}" ./common/dialer ./route/rule ./common/zxsec ./common/tls ./protocol/vless ./protocol/vmess ./experimental/clashapi
+          go test -race -count=1 -tags "${SLIM_TAGS}" -ldflags "${SHARED_LDFLAGS}" ./common/dialer ./route/rule ./common/zxsec ./experimental/clashapi
           go test -count=1 -tags "${SLIM_TAGS}" -ldflags "-checklinkname=0 ${SHARED_LDFLAGS}" ./include -run 'TestZXSecSlim'
 
   build-and-release:
+    permissions:
+      contents: write
     name: Build Linux ARM64 & Publish Release
     needs: test
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
