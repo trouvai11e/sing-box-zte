@@ -346,8 +346,7 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
 		return continueResult
 	}
 	for currentRuleIndex, currentRule := range r.rules {
-		metadata.ResetRuleCache()
-		if !currentRule.Match(&metadata) {
+		if !matchRouteRule(currentRule, &metadata) {
 			continue
 		}
 		ruleDescription := currentRule.String()
@@ -602,6 +601,12 @@ func (r *Router) prepareMatchMetadata(ctx context.Context, metadata *adapter.Inb
 	return nil
 }
 
+func matchRouteRule(rule adapter.Rule, metadata *adapter.InboundContext) bool {
+	metadata.ResetRuleCache()
+	metadata.RouteRuleSetNonDestination = false
+	return rule.Match(metadata)
+}
+
 func (r *Router) matchRule(
 	ctx context.Context, metadata *adapter.InboundContext,
 	inputConn net.Conn, inputPacketConn N.PacketConn,
@@ -616,8 +621,7 @@ func (r *Router) matchRule(
 
 match:
 	for currentRuleIndex, currentRule := range r.rules {
-		metadata.ResetRuleCache()
-		if !currentRule.Match(metadata) {
+		if !matchRouteRule(currentRule, metadata) {
 			continue
 		}
 		ruleDescription := currentRule.String()

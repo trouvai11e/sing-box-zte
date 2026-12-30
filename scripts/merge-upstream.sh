@@ -93,7 +93,9 @@ elif [[ "${MT_RC}" -eq 1 ]]; then
   cat "${CONFLICTS_OUT}" >&2
   if [[ "${APPLY_CONFLICTS}" == "true" ]]; then
     git read-tree --reset -u "${CONFLICT_TREE}"
-    echo "[merge-upstream] Conflict markers written to working tree." >&2
+    # merge-tree emits Git-quoted paths, accepted by --pathspec-from-file.
+    git --literal-pathspecs reset -q HEAD --pathspec-from-file="${CONFLICTS_OUT}"
+    echo "[merge-upstream] Conflicts left unstaged. Resolve them, stage the fixes and run git diff --cached --check before committing." >&2
   fi
   exit 2
 else

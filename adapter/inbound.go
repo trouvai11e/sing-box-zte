@@ -103,6 +103,7 @@ type InboundContext struct {
 	QueryDNSSEC                         bool
 	FakeIP                              bool
 	PreMatch                            bool
+	RouteRuleSetNonDestination          bool
 
 	// rule cache
 

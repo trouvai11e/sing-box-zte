@@ -127,6 +127,7 @@ func TestIsDestinationScopedRouteRule(t *testing.T) {
 		"wifi_ssid=HomeWiFi",
 		"!(domain_suffix=.google.com)",
 		"rule_set_ip_cidr_match_source=true",
+		"preferred_by=auto",
 	}
 	for _, r := range deny {
 		if IsDestinationScopedRouteRule(r) {
@@ -523,11 +524,21 @@ func TestDirectFlowTrackerFiltering(t *testing.T) {
 
 	ip1 := netip.MustParseAddr("17.253.144.10")
 	_ = tracker.RoutedConnection(context.Background(), c1, adapter.InboundContext{
-		InboundType:   C.TypeTProxy,
-		Destination:   M.SocksaddrFrom(ip1, 443),
-		RouteRule:     "domain_suffix=.cn",
-		OutboundChain: []adapter.Outbound{directOB},
+		InboundType:                C.TypeTProxy,
+		Destination:                M.SocksaddrFrom(ip1, 443),
+		RouteRule:                  "domain_suffix=.cn",
+		OutboundChain:              []adapter.Outbound{directOB},
+		RouteRuleSetNonDestination: true,
 	}, nil, directOB)
+
+	_ = tracker.RoutedFlow(context.Background(), adapter.InboundContext{
+		InboundType:                C.TypeTun,
+		Destination:                M.SocksaddrFrom(netip.MustParseAddr("9.9.9.9"), 443),
+		RouteRuleSetNonDestination: true,
+	}, stubFlowRule{desc: "rule_set=conditional"}, directOB)
+	if mgr.filteredRule.Load() != 1 {
+		t.Fatal("conditional rule set was not filtered")
+	}
 
 	ip2 := netip.MustParseAddr("2400:3200::1")
 	_ = tracker.RoutedFlow(context.Background(), adapter.InboundContext{

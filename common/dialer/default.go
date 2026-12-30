@@ -488,16 +488,22 @@ func (d *DefaultDialer) trackConn(ctx context.Context, destination M.Socksaddr, 
 		conn = &udpConn{Conn: conn, rawConn: rawConn}
 	}
 	if metadata := adapter.ContextFrom(ctx); metadata != nil {
-		isDirect := false
+		skipStamp := false
 		if d.outboundManager != nil && metadata.Outbound != "" {
-			if ob, loaded := d.outboundManager.Outbound(metadata.Outbound); loaded && ob.Type() == C.TypeDirect {
-				isDirect = true
+			if ob, loaded := d.outboundManager.Outbound(metadata.Outbound); loaded {
+				// A shared tunnel must not inherit its first stream's class.
+				mux, multiplex := ob.(adapter.OutboundWithMultiplex)
+				skipStamp = ob.Type() == C.TypeDirect || ob.Type() == C.TypeAnyTLS || (multiplex && mux.MultiplexEnabled())
 			}
 		} else if metadata.Destination.IsValid() && metadata.Destination == destination {
-			isDirect = true
+			skipStamp = true
 		}
-		if !isDirect {
-			zx279133sec.StampOuterConnForFlow(conn, destination.IsIPv6(), 0, metadata.Network, metadata.Destination.Port, metadata.Protocol)
+		if !skipStamp {
+			isIPv6 := destination.IsIPv6()
+			if !destination.IsIP() {
+				isIPv6 = M.AddrFromNet(conn.RemoteAddr()).Unmap().Is6()
+			}
+			zx279133sec.StampOuterConnForFlow(conn, isIPv6, 0, metadata.Network, metadata.Destination.Port, metadata.Protocol)
 		}
 	}
 	if d.connectionManager != nil {

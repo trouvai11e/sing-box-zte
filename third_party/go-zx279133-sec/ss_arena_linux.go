@@ -31,9 +31,10 @@ func unwrapHWGCM(a cipher.AEAD) *hwGCM {
 
 func (w *SSArenaWriter) writeChunksPlatform(nonce []byte, src []byte, dst io.Writer, dstRaw syscall.RawConn) (int, error) {
 	hw := unwrapHWGCM(w.aead)
-	if hw == nil || hw.closed.Load() || hw.dev == nil {
+	if hw == nil || hw.dev == nil || !hw.refs.acquire() {
 		return w.writeChunksSoftware(nonce, src, dst)
 	}
+	defer hw.refs.release(hw.free)
 
 	written := 0
 	var frames [ssMaxTxBatchChunks][]byte
@@ -169,9 +170,10 @@ func (w *SSArenaWriter) writeFramesFromArena(dst io.Writer, dstRaw syscall.RawCo
 
 func (r *SSArenaReader) readIntoPlatform(nonce []byte, dst []byte, src io.Reader, srcRaw syscall.RawConn) (int, error) {
 	hw := unwrapHWGCM(r.aead)
-	if hw == nil || hw.closed.Load() || hw.dev == nil {
+	if hw == nil || hw.dev == nil || !hw.refs.acquire() {
 		return r.readIntoSoftware(nonce, dst, src)
 	}
+	defer hw.refs.release(hw.free)
 
 	slotCap := int(hw.dev.info.SlotSize) - ssRxDataBase
 	if slotCap <= ssHdrLen+gcmTagSize {

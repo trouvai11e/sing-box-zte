@@ -10,7 +10,6 @@ import (
 	"crypto/sha256"
 	"hash"
 	"runtime"
-	"sync/atomic"
 )
 
 // --- AES-128-CCM (ZX_SEC_ALG_AES_128_CCM) ---
@@ -21,7 +20,7 @@ type hwCCM struct {
 	sessID     uint32
 	tagSize    int
 	minHWBytes int
-	closed     atomic.Bool
+	refs       sessionRefs
 }
 
 // NewAESCCM returns a cipher.AEAD (12-byte nonce, even tagSize 4..16) backed by
@@ -61,9 +60,10 @@ func NewAESCCMWithThreshold(key []byte, tagSize, minHWBytes int) (cipher.AEAD, e
 func (c *hwCCM) finalize() { _ = c.Close() }
 
 func (c *hwCCM) Close() error {
-	if !c.closed.CompareAndSwap(false, true) {
-		return nil
-	}
+	return c.refs.close(c.free)
+}
+
+func (c *hwCCM) free() error {
 	runtime.SetFinalizer(c, nil)
 	return c.dev.FreeSession(c.sessID)
 }
@@ -82,10 +82,11 @@ func (c *hwCCM) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
 	if aLen > 0 {
 		aadPadLen = (aLen + 2 + 15) &^ 15
 	}
-	if c.closed.Load() {
+	if !c.refs.acquire() {
 		sdkStats.aesCCM.tx.recordSW(pLen, FallbackClosed)
 		return c.sw.Seal(dst, nonce, plaintext, additionalData)
 	}
+	defer c.refs.release(c.free)
 	if pLen < c.minHWBytes || pLen == 0 {
 		sdkStats.aesCCM.tx.recordSW(pLen, FallbackShortPayload)
 		return c.sw.Seal(dst, nonce, plaintext, additionalData)
@@ -146,10 +147,11 @@ func (c *hwCCM) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, err
 	if aLen > 0 {
 		aadPadLen = (aLen + 2 + 15) &^ 15
 	}
-	if c.closed.Load() {
+	if !c.refs.acquire() {
 		sdkStats.aesCCM.rx.recordSW(pLen, FallbackClosed)
 		return c.sw.Open(dst, nonce, ciphertext, additionalData)
 	}
+	defer c.refs.release(c.free)
 	if pLen < c.minHWBytes || pLen == 0 {
 		sdkStats.aesCCM.rx.recordSW(pLen, FallbackShortPayload)
 		return c.sw.Open(dst, nonce, ciphertext, additionalData)
@@ -214,7 +216,7 @@ type hwCTR struct {
 	ctr        [aes.BlockSize]byte
 	out        [aes.BlockSize]byte
 	outUsed    int
-	closed     atomic.Bool
+	refs       sessionRefs
 }
 
 // NewAESCTR returns a cipher.Stream backed by /dev/zx279133-sec for AES-128/192/256-CTR.
@@ -261,9 +263,10 @@ func NewAESCTRWithThreshold(key, iv []byte, minHWBytes int) (cipher.Stream, erro
 func (c *hwCTR) finalize() { _ = c.Close() }
 
 func (c *hwCTR) Close() error {
-	if !c.closed.CompareAndSwap(false, true) {
-		return nil
-	}
+	return c.refs.close(c.free)
+}
+
+func (c *hwCTR) free() error {
 	runtime.SetFinalizer(c, nil)
 	return c.dev.FreeSession(c.sessID)
 }
@@ -319,11 +322,12 @@ func (c *hwCTR) XORKeyStream(dst, src []byte) {
 		}
 	}
 
-	if c.closed.Load() {
+	if !c.refs.acquire() {
 		sdkStats.aesCTR.tx.recordSW(len(src), FallbackClosed)
 		c.xorSoftware(dst, src)
 		return
 	}
+	defer c.refs.release(c.free)
 
 	aligned := len(src) &^ (aes.BlockSize - 1)
 	if aligned < c.minHWBytes {
@@ -393,7 +397,7 @@ type hwCBC struct {
 	dir        uint8
 	minHWBytes int
 	iv         [aes.BlockSize]byte
-	closed     atomic.Bool
+	refs       sessionRefs
 }
 
 // NewAESCBCEncrypter returns a hardware-accelerated CBCMode (+ StatelessCBC + io.Closer).
@@ -450,9 +454,10 @@ func NewAESCBCWithThreshold(key, iv []byte, decrypt bool, minHWBytes int) (CBCMo
 func (c *hwCBC) finalize() { _ = c.Close() }
 
 func (c *hwCBC) Close() error {
-	if !c.closed.CompareAndSwap(false, true) {
-		return nil
-	}
+	return c.refs.close(c.free)
+}
+
+func (c *hwCBC) free() error {
 	runtime.SetFinalizer(c, nil)
 	return c.dev.FreeSession(c.sessID)
 }
@@ -493,11 +498,12 @@ func (c *hwCBC) cryptWithChain(dst, src []byte, curIV *[aes.BlockSize]byte) {
 	}
 	stats := sdkStats.aesCBC.dir(c.dir == DirDecrypt)
 
-	if c.closed.Load() {
+	if !c.refs.acquire() {
 		stats.recordSW(len(src), FallbackClosed)
 		c.cryptSW(dst, src, curIV)
 		return
 	}
+	defer c.refs.release(c.free)
 	if len(src) < c.minHWBytes {
 		stats.recordSW(len(src), FallbackShortPayload)
 		c.cryptSW(dst, src, curIV)
@@ -579,7 +585,7 @@ type hwECB struct {
 	sw         *swAESECB
 	sessID     uint32
 	minHWBytes int
-	closed     atomic.Bool
+	refs       sessionRefs
 }
 
 // NewAESECB returns a hardware-accelerated multi-block AES-128/192/256-ECB processor.
@@ -622,9 +628,10 @@ func (e *hwECB) finalize()      { _ = e.Close() }
 func (e *hwECB) BlockSize() int { return aes.BlockSize }
 
 func (e *hwECB) Close() error {
-	if !e.closed.CompareAndSwap(false, true) {
-		return nil
-	}
+	return e.refs.close(e.free)
+}
+
+func (e *hwECB) free() error {
 	runtime.SetFinalizer(e, nil)
 	return e.dev.FreeSession(e.sessID)
 }
@@ -650,11 +657,12 @@ func (e *hwECB) crypt(dst, src []byte, dir uint8) {
 			e.sw.EncryptBlocks(d, s)
 		}
 	}
-	if e.closed.Load() {
+	if !e.refs.acquire() {
 		stats.recordSW(len(src), FallbackClosed)
 		swFallback(dst, src)
 		return
 	}
+	defer e.refs.release(e.free)
 	if len(src) < e.minHWBytes {
 		stats.recordSW(len(src), FallbackShortPayload)
 		swFallback(dst, src)
@@ -705,12 +713,12 @@ const hmacMaxHWPayload = MaxDataLen - sha256.Size
 
 type hwHMACSHA256 struct {
 	dev        *Device
-	origKey    []byte
+	sw         hash.Hash
 	sessID     uint32
 	minHWBytes int
 	buf        []byte
 	spilled    hash.Hash
-	closed     atomic.Bool
+	refs       sessionRefs
 }
 
 // NewHMACSHA256 returns a hash.Hash (+ io.Closer) backed by /dev/zx279133-sec
@@ -741,11 +749,9 @@ func NewHMACSHA256WithThreshold(key []byte, minHWBytes int) (hash.Hash, error) {
 	if err != nil {
 		return hmac.New(sha256.New, key), nil
 	}
-	copiedKey := make([]byte, len(key))
-	copy(copiedKey, key)
 	h := &hwHMACSHA256{
 		dev:        dev,
-		origKey:    copiedKey,
+		sw:         hmac.New(sha256.New, key),
 		sessID:     sid,
 		minHWBytes: RecommendedMinHWBytes(dev.info.QueueID, minHWBytes),
 	}
@@ -758,11 +764,11 @@ func (h *hwHMACSHA256) Size() int      { return sha256.Size }
 func (h *hwHMACSHA256) BlockSize() int { return sha256.BlockSize }
 
 func (h *hwHMACSHA256) Close() error {
-	if !h.closed.CompareAndSwap(false, true) {
-		return nil
-	}
+	return h.refs.close(h.free)
+}
+
+func (h *hwHMACSHA256) free() error {
 	runtime.SetFinalizer(h, nil)
-	clear(h.origKey)
 	return h.dev.FreeSession(h.sessID)
 }
 
@@ -776,7 +782,8 @@ func (h *hwHMACSHA256) Write(p []byte) (int, error) {
 		return h.spilled.Write(p)
 	}
 	if len(h.buf)+len(p) > hmacMaxHWPayload {
-		sw := hmac.New(sha256.New, h.origKey)
+		sw := h.sw
+		sw.Reset()
 		if len(h.buf) > 0 {
 			_, _ = sw.Write(h.buf)
 			h.buf = h.buf[:0]
@@ -796,15 +803,17 @@ func (h *hwHMACSHA256) Sum(b []byte) []byte {
 	n := len(h.buf)
 	swFallback := func(reason FallbackReason) []byte {
 		sdkStats.hmac.tx.recordSW(n, reason)
-		sw := hmac.New(sha256.New, h.origKey)
+		sw := h.sw
+		sw.Reset()
 		if n > 0 {
 			_, _ = sw.Write(h.buf)
 		}
 		return sw.Sum(b)
 	}
-	if h.closed.Load() {
+	if !h.refs.acquire() {
 		return swFallback(FallbackClosed)
 	}
+	defer h.refs.release(h.free)
 	if n < h.minHWBytes || n == 0 {
 		return swFallback(FallbackShortPayload)
 	}

@@ -53,6 +53,10 @@ func (t *directFlowTracker) observe(metadata *adapter.InboundContext, matchedRul
 	if metadata.FakeIP || metadata.RouteOriginalDestination.IsValid() || !metadata.Destination.Addr.IsValid() {
 		return
 	}
+	if matchedRule != nil && metadata.RouteRuleSetNonDestination {
+		t.mgr.filteredRule.Add(1)
+		return
+	}
 	ruleDesc := metadata.RouteRule
 	if ruleDesc == "" && matchedRule != nil {
 		ruleDesc = matchedRule.String()

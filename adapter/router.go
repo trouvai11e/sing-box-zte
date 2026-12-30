@@ -141,10 +141,11 @@ type DNSRuleSetUpdateValidator interface {
 
 // ip_version is not a headless-rule item, so ContainsIPVersionRule is intentionally absent.
 type RuleSetMetadata struct {
-	ContainsProcessRule      bool
-	ContainsWIFIRule         bool
-	ContainsIPCIDRRule       bool
-	ContainsDNSQueryTypeRule bool
+	ContainsNonDestinationRule bool
+	ContainsProcessRule        bool
+	ContainsWIFIRule           bool
+	ContainsIPCIDRRule         bool
+	ContainsDNSQueryTypeRule   bool
 	// ContainsNonIPCIDRRule signals that the rule-set carries at least one sub-rule
 	// with a predicate other than destination ip_cidr / ip_set, so it can contribute
 	// to DNS pre-response matching. A rule-set where this is false and
