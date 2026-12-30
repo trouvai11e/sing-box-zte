@@ -131,7 +131,7 @@ jobs:
           sed -i 's/^          //' /tmp/notice_body.md
           gh issue create --title "${TITLE}" --body-file /tmp/notice_body.md
 
-      - name: Attempt 3-way merge-tree, verify & open PR
+      - name: Prepare upgrade, verify & update PR
         id: merge
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -147,11 +147,23 @@ jobs:
           fi
 
           BRANCH="sync/sing-box-${TARGET_TAG}"
+          DRAFT_PR=""
           if [[ "${DRY_RUN}" != "true" ]]; then
-            OPEN_PR="$(gh pr list --state open --head "${BRANCH}" --json number --jq '.[0].number' || true)"
+            OPEN_PRS="$(gh api "repos/${GITHUB_REPOSITORY}/pulls" --method GET \
+              -f state=open -f head="${GITHUB_REPOSITORY_OWNER}:${BRANCH}")"
+            OPEN_PR="$(jq -c --arg repo "${GITHUB_REPOSITORY}" '
+              (map(select(.base.ref == "main" and .head.repo.full_name == $repo)) | .[0]) // .[0] // empty
+              ' <<< "${OPEN_PRS}")"
             if [[ -n "${OPEN_PR}" ]]; then
-              echo "PR #${OPEN_PR} is already open for ${BRANCH}."
-              exit 0
+              PR_NUMBER="$(jq -r '.number' <<< "${OPEN_PR}")"
+              DRAFT_SHA="$(jq -r --arg repo "${GITHUB_REPOSITORY}" '
+                select(.draft and .user.login == "github-actions[bot]" and .head.repo.full_name == $repo and .base.ref == "main")
+                | .head.sha' <<< "${OPEN_PR}")"
+              if [[ -z "${DRAFT_SHA}" ]]; then
+                echo "PR #${PR_NUMBER} is already open for ${BRANCH}."
+                exit 0
+              fi
+              DRAFT_PR="${PR_NUMBER}"
             fi
           fi
 
@@ -169,6 +181,11 @@ jobs:
             CONFLICTS="$(cat /tmp/merge_upstream_conflicts.txt 2>/dev/null || echo '(unknown)')"
             echo "Merge conflicts detected:"
             echo "${CONFLICTS}"
+
+            if [[ -n "${DRAFT_PR}" ]]; then
+              echo "Cannot regenerate draft PR #${DRAFT_PR} from main. The draft requires manual conflict resolution."
+              exit 1
+            fi
 
             if [[ "${DRY_RUN}" == "true" ]]; then
               echo "Dry run: skipping conflict issue creation."
@@ -211,6 +228,22 @@ jobs:
 
           # Commit as a SINGLE clean commit on top of main (zero upstream commits imported)
           git commit -m "chore(upstream): upgrade sing-box to ${TARGET_TAG}"
+
+          if [[ -n "${DRAFT_PR}" ]]; then
+            git fetch --no-tags origin "refs/pull/${DRAFT_PR}/head"
+            if [[ "$(git rev-parse FETCH_HEAD)" != "${DRAFT_SHA}" ]]; then
+              echo "Draft PR #${DRAFT_PR} changed before verification."
+              exit 1
+            fi
+            CANDIDATE_TREE="$(git rev-parse 'HEAD^{tree}')"
+            DRAFT_TREE="$(git rev-parse "${DRAFT_SHA}^{tree}")"
+            if [[ "${CANDIDATE_TREE}" != "${DRAFT_TREE}" ]]; then
+              echo "Draft PR #${DRAFT_PR} differs from the regenerated upgrade. Review the branch before retrying."
+              exit 1
+            fi
+            git checkout --detach "${DRAFT_SHA}"
+            echo "Rechecking draft PR #${DRAFT_PR} at ${DRAFT_SHA}."
+          fi
 
           # Verify merged tree with Go 1.26 (PRs opened by GITHUB_TOKEN do not trigger on: pull_request)
           SHARED_LDFLAGS="$(tr '\n' ' ' < release/LDFLAGS)"
@@ -258,9 +291,13 @@ jobs:
             exit 0
           fi
 
-          git push -u origin "${BRANCH}" --force-with-lease
+          if [[ -n "${DRAFT_PR}" && "${VERIFY_OK}" != "true" ]]; then
+            echo "Verification failed. PR #${DRAFT_PR} remains a draft."
+            exit 1
+          fi
 
           TAIL_LOG="$(tail -n 60 "${VERIFY_LOG}")"
+          CHECKED_SHA="$(git rev-parse HEAD)"
           if [[ "${VERIFY_OK}" == "true" ]]; then
             STATUS_LINE="✅ **All Go 1.26 checks passed** (\`third_party/go-zx279133-sec\` vet+race, \`common/zxsec\` + \`clashapi\` vet+race, \`TestZXSecSlim\`, static \`linux/arm64\` ELF build)."
           else
@@ -274,6 +311,7 @@ jobs:
             echo "- \`.github/upstream-state.json\` updated to \`${TARGET_TAG}\`."
             echo ""
             echo "${STATUS_LINE}"
+            echo "Checked commit: \`${CHECKED_SHA}\`."
             echo ""
             echo "> **Note:** PRs created by \`GITHUB_TOKEN\` do not trigger \`on: pull_request\` automatically, so the full test and ARM64 build suite was run directly inside \`upstream-sync.yml\`."
             echo ""
@@ -287,6 +325,27 @@ jobs:
             echo "### After merging"
             echo "Trigger \`release-zxsec.yml\` with tag \`${TARGET_TAG}-zxsec.1\` (or push tag \`${TARGET_TAG}-zxsec.1\`) to publish the new release."
           } > /tmp/pr_body.md
+
+          if [[ -n "${DRAFT_PR}" ]]; then
+            require_verified_draft() {
+              local current_sha
+              current_sha="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${DRAFT_PR}" \
+                --jq 'select(.state == "open" and .draft and .base.ref == "main") | .head.sha')"
+              if [[ "${current_sha}" != "${DRAFT_SHA}" ]]; then
+                echo "Draft PR #${DRAFT_PR} changed after verification."
+                exit 1
+              fi
+            }
+
+            require_verified_draft
+            gh api "repos/${GITHUB_REPOSITORY}/pulls/${DRAFT_PR}" --method PATCH \
+              -F body=@/tmp/pr_body.md >/dev/null
+            require_verified_draft
+            gh pr ready "${DRAFT_PR}"
+            exit 0
+          fi
+
+          git push -u origin "${BRANCH}" --force-with-lease
 
           PR_URL=""
           PR_ARGS=()
