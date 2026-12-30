@@ -21,9 +21,10 @@ func (g *hwGCM) SealArenaBatch(items []AEADBatchItem) error {
 		it.Dst = g.Seal(out[:0], it.Nonce, it.Plaintext, it.AAD)
 		return nil
 	}
-	if g.closed.Load() || g.dev == nil {
+	if g.dev == nil || !g.refs.acquire() {
 		return sealBatchSoftware(g.sw, items, FallbackClosed, true)
 	}
+	defer g.refs.release(g.free)
 
 	slotOff, slotBuf, ok := g.dev.TryAcquireSlot()
 	if !ok {
@@ -72,9 +73,10 @@ func (g *hwGCM) OpenArenaBatch(items []AEADBatchItem) error {
 		it.Dst = res
 		return nil
 	}
-	if g.closed.Load() || g.dev == nil {
+	if g.dev == nil || !g.refs.acquire() {
 		return openBatchSoftware(g.sw, items, FallbackClosed, true)
 	}
+	defer g.refs.release(g.free)
 
 	slotOff, slotBuf, ok := g.dev.TryAcquireSlot()
 	if !ok {

@@ -18,6 +18,44 @@ import (
 
 const closingBit uint64 = 1 << 63
 
+// sessionRefs counts active users of a kernel session ID. Close seals the
+// counter without waiting for blocked socket I/O. Only the transition to
+// closingBit with zero users may free the slot and associated key material.
+type sessionRefs struct{ state atomic.Uint64 }
+
+func (r *sessionRefs) acquire() bool {
+	for {
+		n := r.state.Load()
+		if n&closingBit != 0 {
+			return false
+		}
+		if r.state.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+}
+
+func (r *sessionRefs) release(free func() error) {
+	if r.state.Add(^uint64(0)) == closingBit {
+		_ = free()
+	}
+}
+
+func (r *sessionRefs) close(free func() error) error {
+	for {
+		n := r.state.Load()
+		if n&closingBit != 0 {
+			return nil
+		}
+		if r.state.CompareAndSwap(n, n|closingBit) {
+			if n == 0 {
+				return free()
+			}
+			return nil
+		}
+	}
+}
+
 // Device manages a single per-process /dev/zx279133-sec file descriptor,
 // its Write-Combining mmap arena, and a lock-free channel pool of 64 KiB slots.
 //
@@ -399,7 +437,7 @@ type hwGCM struct {
 	minHWBytes int
 	rawKey     []byte
 	large      gcmLargeHelper
-	closed     atomic.Bool
+	refs       sessionRefs
 }
 
 // NewAESGCM returns a cipher.AEAD backed by /dev/zx279133-sec for payloads
@@ -461,11 +499,12 @@ func (g *hwGCM) finalize() {
 	_ = g.Close()
 }
 
-// Close explicitly frees the hardware-resident session slot before GC.
+// Close retires the session once all in-flight operations finish.
 func (g *hwGCM) Close() error {
-	if !g.closed.CompareAndSwap(false, true) {
-		return nil
-	}
+	return g.refs.close(g.free)
+}
+
+func (g *hwGCM) free() error {
 	runtime.SetFinalizer(g, nil)
 	g.large.close(g.dev)
 	clear(g.rawKey)
@@ -482,10 +521,11 @@ func (g *hwGCM) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
 	pLen := len(plaintext)
 	aLen := len(additionalData)
 	outLen := pLen + gcmTagSize
-	if g.closed.Load() {
+	if !g.refs.acquire() {
 		sdkStats.aesGCM.tx.recordSW(pLen, FallbackClosed)
 		return g.sw.Seal(dst, nonce, plaintext, additionalData)
 	}
+	defer g.refs.release(g.free)
 	if pLen < g.minHWBytes {
 		sdkStats.aesGCM.tx.recordSW(pLen, FallbackShortPayload)
 		return g.sw.Seal(dst, nonce, plaintext, additionalData)
@@ -552,10 +592,11 @@ func (g *hwGCM) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, err
 	}
 	pLen := len(ciphertext) - gcmTagSize
 	aLen := len(additionalData)
-	if g.closed.Load() {
+	if !g.refs.acquire() {
 		sdkStats.aesGCM.rx.recordSW(pLen, FallbackClosed)
 		return g.sw.Open(dst, nonce, ciphertext, additionalData)
 	}
+	defer g.refs.release(g.free)
 	if pLen < g.minHWBytes {
 		sdkStats.aesGCM.rx.recordSW(pLen, FallbackShortPayload)
 		return g.sw.Open(dst, nonce, ciphertext, additionalData)
