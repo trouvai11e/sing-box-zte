@@ -85,13 +85,25 @@ func isNonIPCIDRHeadlessRule(rule option.DefaultHeadlessRule) bool {
 	return !reflect.DeepEqual(rule, ipOnly)
 }
 
+// Allow only destination matchers, including compiled SRS representations.
+func isNonDestinationHeadlessRule(rule option.DefaultHeadlessRule) bool {
+	destination := option.DefaultHeadlessRule{
+		Domain: rule.Domain, DomainSuffix: rule.DomainSuffix, DomainKeyword: rule.DomainKeyword,
+		DomainRegex: rule.DomainRegex, DomainMatcher: rule.DomainMatcher,
+		AdGuardDomain: rule.AdGuardDomain, AdGuardDomainMatcher: rule.AdGuardDomainMatcher,
+		IPCIDR: rule.IPCIDR, IPSet: rule.IPSet,
+	}
+	return !reflect.DeepEqual(rule, destination)
+}
+
 func buildRuleSetMetadata(headlessRules []option.HeadlessRule) adapter.RuleSetMetadata {
 	return adapter.RuleSetMetadata{
-		ContainsProcessRule:      HasHeadlessRule(headlessRules, isProcessHeadlessRule),
-		ContainsWIFIRule:         HasHeadlessRule(headlessRules, isWIFIHeadlessRule),
-		ContainsIPCIDRRule:       HasHeadlessRule(headlessRules, isIPCIDRHeadlessRule),
-		ContainsDNSQueryTypeRule: HasHeadlessRule(headlessRules, isDNSQueryTypeHeadlessRule),
-		ContainsNonIPCIDRRule:    HasHeadlessRule(headlessRules, isNonIPCIDRHeadlessRule),
+		ContainsNonDestinationRule: HasHeadlessRule(headlessRules, isNonDestinationHeadlessRule),
+		ContainsProcessRule:        HasHeadlessRule(headlessRules, isProcessHeadlessRule),
+		ContainsWIFIRule:           HasHeadlessRule(headlessRules, isWIFIHeadlessRule),
+		ContainsIPCIDRRule:         HasHeadlessRule(headlessRules, isIPCIDRHeadlessRule),
+		ContainsDNSQueryTypeRule:   HasHeadlessRule(headlessRules, isDNSQueryTypeHeadlessRule),
+		ContainsNonIPCIDRRule:      HasHeadlessRule(headlessRules, isNonIPCIDRHeadlessRule),
 	}
 }
 

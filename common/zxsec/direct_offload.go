@@ -420,6 +420,7 @@ func hasRuleKeyToken(s, token string) bool {
 
 var nonDestinationRuleTokens = [...]string{
 	"clash_mode=",
+	"preferred_by=",
 	"inbound=",
 	"ip_version=",
 	"network=",

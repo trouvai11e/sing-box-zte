@@ -25,13 +25,13 @@ import (
 type zxsecSSFastConn struct {
 	*zxsecTrackedConn
 
-	txMu      sync.Mutex
-	txReady   bool
-	txFailed  bool
-	txArena   *zx279133sec.SSArenaWriter
-	txNonce   []byte
-	txDst     io.Writer
-	txDstRaw  syscall.RawConn
+	txMu     sync.Mutex
+	txReady  bool
+	txFailed bool
+	txArena  *zx279133sec.SSArenaWriter
+	txNonce  []byte
+	txDst    io.Writer
+	txDstRaw syscall.RawConn
 
 	rxMu     sync.Mutex
 	rxReady  bool
@@ -73,30 +73,56 @@ func readUnexportedField(structVal reflect.Value, name string) (reflect.Value, b
 	return reflect.NewAt(f.Type(), unsafe.Pointer(f.UnsafeAddr())).Elem(), true
 }
 
-func extractRawConn(v any) syscall.RawConn {
-	for i := 0; i < 8 && v != nil; i++ {
-		if sc, ok := v.(syscall.Conn); ok {
-			if raw, err := sc.SyscallConn(); err == nil && raw != nil {
-				return raw
+// Only a concrete TCP socket is a safe endpoint. Even syscall.Conn can be
+// promoted by an embedding wrapper that transforms the stream.
+func extractRawConn(v any, write bool) syscall.RawConn {
+	for depth := 0; depth < 8; depth++ {
+		if tcp, ok := v.(*net.TCPConn); ok {
+			raw, err := tcp.SyscallConn()
+			if err != nil {
+				return nil
+			}
+			return raw
+		}
+		if early, ok := v.(N.EarlyConn); ok && early.NeedHandshake() {
+			return nil
+		}
+		if write {
+			w, ok := v.(N.WriterWithUpstream)
+			if !ok || !w.WriterReplaceable() {
+				return nil
+			}
+			if _, ok := v.(N.WriteCounter); ok {
+				return nil
+			}
+			if early, ok := v.(N.EarlyWriter); ok && early.NeedHandshakeForWrite() {
+				return nil
+			}
+			if up, ok := v.(N.WithUpstreamWriter); ok {
+				v = up.UpstreamWriter()
+				continue
+			}
+		} else {
+			r, ok := v.(N.ReaderWithUpstream)
+			if !ok || !r.ReaderReplaceable() {
+				return nil
+			}
+			if _, ok := v.(N.ReadCounter); ok {
+				return nil
+			}
+			if early, ok := v.(N.EarlyReader); ok && early.NeedHandshakeForRead() {
+				return nil
+			}
+			if up, ok := v.(N.WithUpstreamReader); ok {
+				v = up.UpstreamReader()
+				continue
 			}
 		}
-		if up, ok := v.(interface{ Upstream() any }); ok {
-			next := up.Upstream()
-			if next == v {
-				break
-			}
-			v = next
-			continue
+		up, ok := v.(interface{ Upstream() any })
+		if !ok {
+			return nil
 		}
-		if nc, ok := v.(interface{ NetConn() net.Conn }); ok {
-			next := nc.NetConn()
-			if next == v {
-				break
-			}
-			v = next
-			continue
-		}
-		break
+		v = up.Upstream()
 	}
 	return nil
 }
@@ -162,7 +188,7 @@ func (c *zxsecSSFastConn) tryBindTXLocked() bool {
 	c.txArena = zx279133sec.NewSSArenaWriter(aead, maxChunk)
 	c.txNonce = nonce
 	c.txDst = dst
-	c.txDstRaw = extractRawConn(dst)
+	c.txDstRaw = extractRawConn(dst, true)
 	c.txReady = true
 	return true
 }
@@ -234,7 +260,7 @@ func (c *zxsecSSFastConn) tryBindRXLocked() bool {
 	c.rxArena = zx279133sec.NewSSArenaReader(aead, 0xFFFF)
 	c.rxNonce = nonce
 	c.rxSrc = src
-	c.rxSrcRaw = extractRawConn(src)
+	c.rxSrcRaw = extractRawConn(src, false)
 	c.rxReady = true
 	return true
 }

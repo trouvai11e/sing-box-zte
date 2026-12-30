@@ -338,3 +338,30 @@ func NewLogicalRule(ctx context.Context, logger log.ContextLogger, options optio
 	}
 	return rule, nil
 }
+
+// HasNonDestinationRuleSet checks current metadata so rule-set reloads are
+// reflected in decisions to offload an entire destination.
+func (r *DefaultRule) HasNonDestinationRuleSet() bool {
+	item := r.ruleSetItem
+	if item == nil {
+		return false
+	}
+	if item.ipCidrMatchSource {
+		return true
+	}
+	for _, set := range item.setList {
+		if set.Metadata().ContainsNonDestinationRule {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *LogicalRule) HasNonDestinationRuleSet() bool {
+	for _, child := range r.rules {
+		if rule, ok := child.(interface{ HasNonDestinationRuleSet() bool }); ok && rule.HasNonDestinationRuleSet() {
+			return true
+		}
+	}
+	return false
+}
