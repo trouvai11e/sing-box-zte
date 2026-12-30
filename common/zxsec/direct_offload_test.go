@@ -481,10 +481,6 @@ func (r stubFlowRule) Match(*adapter.InboundContext) bool { return true }
 func (r stubFlowRule) Action() adapter.RuleAction         { return nil }
 func (r stubFlowRule) String() string                     { return r.desc }
 
-type scopedFlowRule struct{ stubFlowRule }
-
-func (scopedFlowRule) HasNonDestinationRuleSet() bool { return true }
-
 func TestDirectFlowTrackerFiltering(t *testing.T) {
 	var (
 		mu       sync.Mutex
@@ -528,17 +524,18 @@ func TestDirectFlowTrackerFiltering(t *testing.T) {
 
 	ip1 := netip.MustParseAddr("17.253.144.10")
 	_ = tracker.RoutedConnection(context.Background(), c1, adapter.InboundContext{
-		InboundType:   C.TypeTProxy,
-		Destination:   M.SocksaddrFrom(ip1, 443),
-		RouteRule:     "domain_suffix=.cn",
-		OutboundChain: []adapter.Outbound{directOB},
+		InboundType:                C.TypeTProxy,
+		Destination:                M.SocksaddrFrom(ip1, 443),
+		RouteRule:                  "domain_suffix=.cn",
+		OutboundChain:              []adapter.Outbound{directOB},
+		RouteRuleSetNonDestination: true,
 	}, nil, directOB)
 
 	_ = tracker.RoutedFlow(context.Background(), adapter.InboundContext{
-		InboundType: C.TypeTun,
-		Destination: M.SocksaddrFrom(netip.MustParseAddr("9.9.9.9"), 443),
-		RouteRule:   "rule_set=conditional",
-	}, scopedFlowRule{}, directOB)
+		InboundType:                C.TypeTun,
+		Destination:                M.SocksaddrFrom(netip.MustParseAddr("9.9.9.9"), 443),
+		RouteRuleSetNonDestination: true,
+	}, stubFlowRule{desc: "rule_set=conditional"}, directOB)
 	if mgr.filteredRule.Load() != 1 {
 		t.Fatal("conditional rule set was not filtered")
 	}

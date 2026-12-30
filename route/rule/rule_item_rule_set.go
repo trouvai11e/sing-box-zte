@@ -72,6 +72,9 @@ func (r *RuleSetItem) Match(metadata *adapter.InboundContext) bool {
 }
 
 func (r *RuleSetItem) matchWithOuterGroups(metadata *adapter.InboundContext, outerGroups ruleGroupMatch) bool {
+	if r.ipCidrMatchSource {
+		metadata.RouteRuleSetNonDestination = true
+	}
 	outerDone := outerGroups.done()
 	var (
 		matched        bool
@@ -83,6 +86,9 @@ func (r *RuleSetItem) matchWithOuterGroups(metadata *adapter.InboundContext, out
 		var rule adapter.HeadlessRule = ruleSet
 		if provider, isProvider := ruleSet.(ruleSetContentProvider); isProvider {
 			content := provider.loadContent()
+			if content.metadata.ContainsNonDestinationRule {
+				metadata.RouteRuleSetNonDestination = true
+			}
 			branch := content.mergeableRule()
 			if branch != nil {
 				branchGroups, branchMatched := branch.evaluateForMerge(metadata)
@@ -102,6 +108,8 @@ func (r *RuleSetItem) matchWithOuterGroups(metadata *adapter.InboundContext, out
 				continue
 			}
 			rule = content
+		} else {
+			metadata.RouteRuleSetNonDestination = true
 		}
 		if outerDone && rule.Match(metadata) {
 			if metadata.DeferredIPCIDRMatchGroups == 0 {
